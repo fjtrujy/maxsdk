@@ -13,6 +13,13 @@
      1.x   49 transfer2, 50 transfer_reset2
      2.x   49 rm_transfer_init, 50 imode_transfer_init, 51 transfer2,
            52 transfer_reset2
+     2.3+  61 pad_transfer_init, 62 transfer_reset, 2.4: 63 mc_transfer_init, each
+           with a semaphore of sio2man's own around the session (used by the
+           modules sio2d, mc2_d and ds2u_d that games bring along). They call
+           23, 24 and 26 inside sio2man, past the hooks there, so they have
+           hooks of their own. Those leave sio2man's semaphore alone: the lock
+           does its work, and a suspended session (sio2hub_emulate) would keep
+           it from the thread that has the lock by then.
 
    A table shorter than an entry has not got it (old sio2man 1.1 has none of
    46 and up).
@@ -38,7 +45,7 @@
 #include <thsemap.h>
 #include <sio2hub.h>
 
-IRX_ID("sio2hub", 1, 3);
+IRX_ID("sio2hub", 1, 4);
 
 extern struct irx_export_table _exp_sio2hub;
 
@@ -63,6 +70,27 @@ static int session_v;
    session suspended by sio2hub_lock, resumed when the emulator returns */
 static int emu_tid = -1, emu_suspended, emu_v;
 static init_fn *emu_init;
+
+/* Sony's ChangeThreadPriority takes the wait data of any waiting thread for the
+   object it waits on. In DelayThread that is the time: it reads the memory at
+   that address (noise of the power-on, below the kernel), may follow a queue
+   that is not there, and the IOP stops with an address error. So a thread in
+   DelayThread or SleepThread keeps its priority until it is out of it. */
+#define LOOK_USEC 200
+
+static int movable(const iop_thread_info_t *t)
+{
+  return !(t->status & THS_WAIT) || (t->waitType != TSW_DELAY && t->waitType != TSW_SLEEP);
+}
+
+static void set_priority(int tid, int prio)
+{
+  iop_thread_info_t t;
+
+  while (tid != GetThreadId() && ReferThreadStatus(tid, &t) == 0 && !movable(&t))
+    DelayThread(LOOK_USEC);
+  ChangeThreadPriority(tid, prio);
+}
 
 static void hooked_init(init_fn *f, int v)
 {
@@ -104,7 +132,7 @@ static void hooked_reset(reset_fn *f)
     /* release first: the waiter runs at once, before the holder drops back */
     SignalSema(lock);
     if (tid >= 0)
-      ChangeThreadPriority(tid, prio);
+      set_priority(tid, prio);
   }
 }
 
@@ -132,20 +160,28 @@ static void take_lock(void)
   iop_thread_info_t me, h;
   int s, tid;
 
-  if (PollSema(lock) == 0)
-    return;
-  tid = holder();
-  if (tid >= 0 && ReferThreadStatus(TH_SELF, &me) == 0 && ReferThreadStatus(tid, &h) == 0 &&
-      h.currentPriority > me.currentPriority) {
-    CpuSuspendIntr(&s);
-    if (boosted != tid) {
-      boosted = tid;
-      boosted_prio = h.currentPriority;
+  while (PollSema(lock) != 0) {
+    tid = holder();
+    if (tid < 0 || ReferThreadStatus(TH_SELF, &me) != 0 || ReferThreadStatus(tid, &h) != 0 ||
+        h.currentPriority <= me.currentPriority) {
+      WaitSema(lock);
+      return;
     }
-    CpuResumeIntr(s);
-    ChangeThreadPriority(tid, me.currentPriority);
+    /* the holder is below this thread, so between the look at it and the
+       change it cannot run and start a delay */
+    if (movable(&h)) {
+      CpuSuspendIntr(&s);
+      if (boosted != tid) {
+        boosted = tid;
+        boosted_prio = h.currentPriority;
+      }
+      CpuResumeIntr(s);
+      ChangeThreadPriority(tid, me.currentPriority);
+      WaitSema(lock);
+      return;
+    }
+    DelayThread(LOOK_USEC);
   }
-  WaitSema(lock);
 }
 
 /* ----------------------------------------------------------- port claims */
@@ -156,7 +192,7 @@ static struct {
   sio2hub_emu_fn *fn;
   void *arg;
 } emu[4];
-static void *orig[2][53];
+static void *orig[2][64];
 
 static int hooked_xfer(xfer_fn *f, sio2_transfer_data_t *td)
 {
@@ -248,16 +284,20 @@ static iop_library_t *hooked[2];
 INIT(0, 23) INIT(0, 24) XFER(0, 25) RESET(0, 26) INIT(0, 46) INIT(0, 47) INIT(0, 48) XFER(0, 49) RESET(0, 50)
 INIT(1, 23) INIT(1, 24) XFER(1, 25) RESET(1, 26) INIT(1, 46) INIT(1, 47) INIT(1, 48) INIT(1, 49) INIT(1, 50)
 XFER(1, 51) RESET(1, 52)
+static void init_1_61(void) { hooked_init((init_fn *)orig[1][23], 1); }
+static void reset_1_62(void) { hooked_reset((reset_fn *)orig[1][26]); }
+static void init_1_63(void) { hooked_init((init_fn *)orig[1][24], 1); }
 
 struct hook {
   u8 nr;
   void *f;
 };
-static const struct hook hooks[2][12] = {
+static const struct hook hooks[2][15] = {
   {{23, init_0_23}, {24, init_0_24}, {25, xfer_0_25}, {26, reset_0_26}, {46, init_0_46},
    {47, init_0_47}, {48, init_0_48}, {49, xfer_0_49}, {50, reset_0_50}},
   {{23, init_1_23}, {24, init_1_24}, {25, xfer_1_25}, {26, reset_1_26}, {46, init_1_46}, {47, init_1_47},
-   {48, init_1_48}, {49, init_1_49}, {50, init_1_50}, {51, xfer_1_51}, {52, reset_1_52}},
+   {48, init_1_48}, {49, init_1_49}, {50, init_1_50}, {51, xfer_1_51}, {52, reset_1_52},
+   {61, init_1_61}, {62, reset_1_62}, {63, init_1_63}},
 };
 
 static unsigned int table_size(iop_library_t *lib)
@@ -563,7 +603,7 @@ void sio2hub_unlock(void)
   CpuResumeIntr(s);
   SignalSema(lock);
   if (tid >= 0)
-    ChangeThreadPriority(tid, prio);
+    set_priority(tid, prio);
 }
 
 /* ---------------------------------------------------------------- start */

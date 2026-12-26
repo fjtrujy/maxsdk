@@ -1,6 +1,6 @@
 # sio2hub: one owner of the SIO2
 
-`iop/sio/sio2hub` (`sio2hub.irx` 1.3, library `sio2hub` 1.2, `common/include/sio2hub.h`).
+`iop/sio/sio2hub` (`sio2hub.irx` 1.4, library `sio2hub` 1.2, `common/include/sio2hub.h`).
 
 ## Why
 
@@ -34,7 +34,14 @@ sio2hub hooks sio2man once and gives the other drivers a small interface.
   `xsio2man.h`, `rsio2man.h`):
   - both: 23 pad init, 24 mc init, 25 transfer, 26 reset, 46 pad init2, 47 mc init2, 48 mtap init;
   - 1.x: 49 transfer2, 50 reset2;
-  - 2.x: 49 rm init, 50 imode init, 51 transfer2, 52 reset2.
+  - 2.x: 49 rm init, 50 imode init, 51 transfer2, 52 reset2;
+  - 2.3 and 2.4: 61 pad init, 62 reset; 2.4: 63 mc init (ps2sdk: `sio2_pad2_transfer_init`,
+    `sio2_transfer_reset3`, `sio2_mc2_transfer_init`). sio2man puts a semaphore of its own around
+    these sessions and calls 23, 24 and 26 internally, past the hooks there. The modules sio2d,
+    mc2_d and ds2u_d use only these (Guitar Hero III, GUN, Ace Combat 04, Max Payne 2). Unhooked
+    (module 1.3 and older), an MMCE read could run through the game's pad or card session: Guitar
+    Hero III froze after its legal screen. The hooks do not take sio2man's semaphore: the lock
+    does its work.
 
   A sio2man without a reset (before 1.2) is not hooked.
 - **One lock** (`sio2hub_lock`/`sio2hub_unlock`): every hooked init takes it, every reset gives
@@ -45,6 +52,12 @@ sio2hub hooks sio2man once and gives the other drivers a small interface.
   the thread whose init took the lock, or the thread in `sio2hub_lock`. A semaphore is handed to
   a waiting thread before it runs, so a thread that got the lock but has not run yet is found
   among the waiting inits as the one that no longer waits.
+  A holder in `DelayThread` or `SleepThread` gets the priority only when it is out of it (the
+  waiter sleeps 200 us and looks again): Sony's `ChangeThreadPriority` takes the time of a delay
+  for the address of an object with a queue. It reads low IOP memory there, which nobody clears
+  after the power-on: 0 in PCSX2, noise on a PS2, and then the IOP stops with an address error.
+  Module 1.3 and older did that when a driver waited for a card driver that paused inside its
+  session: Sakura Wars 3 on MMCE froze at a different point each time.
 - **The SIO2 interrupt** is sio2hub's while locked: `sio2hub_wait` sleeps until it comes (with a
   timeout by alarm, or none), and acknowledges it. sio2man's handler goes back at the unlock.
   A driver needs no busy wait for the end of a transfer.
